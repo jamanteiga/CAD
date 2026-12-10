@@ -1,6 +1,15 @@
 // Arranque de WebCAD
+import * as E from './core/entities.js';
 import { app, loadSettings, saveSettings } from './app.js';
 import { Doc } from './core/document.js';
+import * as P3 from './core/plane3d.js';
+// objetos nuevos del espacio modelo: se dibujan sobre el plano de trabajo actual
+Doc.onAdd = (d, e) => {
+  const wp = d.ext?.wp;
+  if (!wp || P3.isWorld(wp) || 'wp' in e) return;
+  if (e.type === '3DSOLID' && e.kind === 'mesh' && !e.local) return; // mallas ya en coordenadas universales (booleanas)
+  e.wp = { o: [...wp.o], u: [...wp.u], v: [...wp.v] };
+};
 import { View } from './view/viewport.js';
 import { Engine } from './cmd/engine.js';
 import * as Draw from './cmd/draw.js';
@@ -16,6 +25,25 @@ import * as Hvac from './cmd/hvac.js';
 import * as Tools from './cmd/tools.js';
 import * as Output from './cmd/output.js';
 import * as Collab from './cmd/collab.js';
+import * as Express from './cmd/express.js';
+import * as Annot2 from './cmd/annot2.js';
+import * as Refs from './cmd/refs.js';
+import * as Layers2 from './cmd/layers2.js';
+import * as Prod2 from './cmd/prod2.js';
+import * as Solid3D from './cmd/solid3d.js';
+import * as V8A from './cmd/v8a.js';
+import * as V8B from './cmd/v8b.js';
+import * as V8C from './cmd/v8c.js';
+import * as V8D from './cmd/v8d.js';
+import * as V8E from './cmd/v8e.js';
+import * as V8F from './cmd/v8f.js';
+import * as Mech from './cmd/mech.js';
+import * as Mech2 from './cmd/mech2.js';
+import * as Mech3 from './cmd/mech3.js';
+import * as Inv3d from './cmd/inv3d.js';
+import { installGL } from './view/glfast.js';
+import { installSpaceMouse } from './ui/spacemouse.js';
+import { createHelp } from './ui/helpcards.js';
 import { Lisp } from './lisp/lisp.js';
 import { createIO } from './io/io.js';
 import { createUI } from './ui/ui.js';
@@ -83,6 +111,29 @@ createUI(app);
 Files.register(app.cmd, app);
 Param.register(app.cmd, app);
 Collab.register(app.cmd, app);
+Express.register(app.cmd, app);
+Annot2.register(app.cmd, app);
+Refs.register(app.cmd, app);
+Layers2.register(app.cmd, app);
+Prod2.register(app.cmd, app);
+Solid3D.register(app.cmd, app);
+installSpaceMouse(app);
+V8A.register(app.cmd, app);
+V8B.register(app.cmd, app);
+V8C.register(app.cmd, app);
+V8D.register(app.cmd, app);
+V8E.register(app.cmd, app);
+V8F.register(app.cmd, app);
+Mech.register(app.cmd, app);
+Mech2.register(app.cmd, app);
+Mech3.register(app.cmd, app);
+Inv3d.register(app.cmd, app);
+installGL(View, app);
+app.help = createHelp(app);
+{ // F1: ficha del comando activo, o la referencia general
+  const H = app.cmd.commands.HELP;
+  app.cmd.register('HELP', async () => { const a = app.cmd.active; if (a && a !== 'HELP' && app.help.card(a).exists) return app.help.show(a); return app.ui.dlg.help(); }, { alias: ['?'], transparent: true, keepSel: true, ...(H ? { transparent: H.transparent, keepSel: H.keepSel } : {}) });
+}
 app.ui.applyLayout();
 app.ui.translateStatic();
 
@@ -140,8 +191,16 @@ app.ui.refresh();
 app.ui.start.show();
 app.ui.cmdline.forceFocus();
 window.webcad = app;
+app.E = E; app.G = G; // geometría y entidades (consola y pruebas)
 
 // aplicación instalable y sin conexión (no dentro de visores incrustados)
 if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol) && !app.io.inArtifact() && window.top === window.self) {
-  navigator.serviceWorker.register('sw.js').catch(() => { /* sin service worker */ });
+  // al publicarse una versión nueva, el service worker se actualiza y la página se recarga una vez (si no hay cambios sin guardar)
+  const hadSW = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadSW || window._swReloaded) return; window._swReloaded = true;
+    if (app.docs.some((d) => d.modified)) app.log('Hay una versión nueva de WebCAD Libre: guarde y recargue la página (F5) para usarla.');
+    else location.reload();
+  });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((r) => r.update()).catch(() => { /* sin service worker */ });
 }

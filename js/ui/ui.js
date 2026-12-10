@@ -1,5 +1,6 @@
 // Ensamblado de la interfaz
 import { h } from './dom.js';
+import * as P3 from '../core/plane3d.js';
 import { icon } from './icons.js';
 import { createDialogs, keyName } from './dialogs.js';
 import { extendDialogs } from './dialogs2.js';
@@ -46,18 +47,27 @@ export function createUI(app) {
   const ws = document.getElementById('wsSel');
   ws.onchange = () => {
     const s = app.settings;
+    const was3d = !!s.ws3d;
+    s.ws3d = ws.value === '3d';
     if (ws.value === 'classic') Object.assign(s, { ribbon: false, menuBar: true, screenMenu: true });
     else if (ws.value === 'both') Object.assign(s, { ribbon: true, menuBar: true, screenMenu: true });
     else Object.assign(s, { ribbon: true, menuBar: false, screenMenu: false });
+    if (s.ws3d && !was3d) {
+      app.ui.ribbon.active = 'home3d';
+      // vista isométrica SO con estilo realista en la ventana principal, como al empezar un modelo 3D
+      const d = app.doc; if (d && !d.ext.view3d) { if (!d.vars.VSCURRENT || d.vars.VSCURRENT === '2dWireframe') d.vars.VSCURRENT = 'Realistic'; app.view.setCam(P3.SWISO); app.view.zoomExtents(); }
+    }
+    if (!s.ws3d && was3d && app.ui.ribbon.active === 'home3d') app.ui.ribbon.active = 'home';
     saveSettings(); ui.applyLayout();
   };
+  ui.setWorkspace = (v) => { ws.value = v; ws.onchange(); };
   const search = document.getElementById('searchBox');
   search.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') { const q = search.value.trim(); search.value = ''; if (q) app.cmd.run(q); ui.cmdline.forceFocus(); } };
 
   ui.setTitle = () => {
     const d = app.doc;
     document.getElementById('title').innerHTML = '';
-    document.getElementById('title').append(h('b', { text: d.name + (d.modified ? '*' : '') }), ' — WebCAD Libre');
+    document.getElementById('title').append(h('b', { text: d.name + (d.modified ? '*' : '') }), ' — WebCAD Libre', app.inv3d?.auth?.user ? h('span', { class: 'ttl-user', title: 'Usuario de INV3D', text: ` · ${app.inv3d.auth.user.username}` }) : '');
     document.title = `${d.name.replace(/\.dwg$/i, '')} — WebCAD Libre`;
     ui.renderFileTabs();
   };
@@ -82,29 +92,38 @@ export function createUI(app) {
 
   // ---- barra de estado
   const status = document.getElementById('status'), coords = document.getElementById('coords');
-  const sbtn = (label, title, on, fn, menu) => { const b = h('button', { class: 'stb' + (on ? ' on' : ''), title, text: label, onclick: fn }); if (menu) b.oncontextmenu = (e) => { e.preventDefault(); menu(e); }; return b; };
-  const chk = (label, title, on, fn) => h('label', { class: 'stchk', title }, h('input', { type: 'checkbox', checked: on, onchange: (e) => fn(e.target.checked) }), label);
-  ui.status = {
+    ui.status = {
     update() {
       const d = app.doc, v = d.vars, s = app.settings;
       status.innerHTML = '';
       const tog = (n) => () => { d.setvar(n, v[n] ? 0 : 1); ui.status.update(); app.view.redraw(); };
+      const ib = (ic, title, on, fn, menu) => { const bt = h('button', { class: 'stb' + (on ? ' on' : ''), title, onclick: fn, html: icon(ic) }); if (menu) bt.oncontextmenu = (e) => { e.preventDefault(); menu(e); }; return bt; };
+      const dd = (title, fn) => h('button', { class: 'stb dd', title, text: '▾', onclick: fn });
+      const sep = () => h('span', { class: 'stsep' });
       status.append(
-        sbtn(d.active === 'Model' ? 'MODELO' : d.mspace ? 'MODELO' : 'PAPEL', 'Espacio modelo o papel', d.active !== 'Model' && !d.mspace, () => { if (d.active !== 'Model') app.cmd.run(d.mspace ? 'PSPACE' : 'MSPACE'); }),
-        sbtn('REJILLA', 'Mostrar rejilla del dibujo (F7)', v.GRIDMODE, tog('GRIDMODE')),
-        sbtn('FORZC', 'Modo forzcursor (F9)', v.SNAPMODE, tog('SNAPMODE')),
-        sbtn('ORTO', 'Modo orto (F8)', v.ORTHOMODE, () => { d.setvar('ORTHOMODE', v.ORTHOMODE ? 0 : 1); if (v.ORTHOMODE) d.setvar('POLARMODE', 0); ui.status.update(); }),
-        sbtn('POLAR', 'Rastreo polar (F10)', v.POLARMODE, () => { d.setvar('POLARMODE', v.POLARMODE ? 0 : 1); if (v.POLARMODE) d.setvar('ORTHOMODE', 0); ui.status.update(); }, () => app.cmd.run('DSETTINGS')),
-        sbtn('REFENT', 'Referencia a objetos (F3) — clic derecho: modos', !(v.OSMODE & 16384), () => { d.setvar('OSMODE', v.OSMODE ^ 16384); ui.status.update(); }, (e) => ui.osnapMenu(e)),
-        sbtn('RASTREO', 'Rastreo de referencias a objetos (F11)', !!(v.AUTOSNAP & 16), () => { d.setvar('AUTOSNAP', v.AUTOSNAP ^ 16); ui.status.update(); }),
-        sbtn('GLN', 'Mostrar/ocultar grosor de línea', v.LWDISPLAY, () => { d.setvar('LWDISPLAY', v.LWDISPLAY ? 0 : 1); ui.status.update(); app.view.redraw(); }),
-        sbtn('DIN', 'Entrada dinámica (F12)', v.DYNMODE, tog('DYNMODE')),
-        chk('Menú clásico', 'Mostrar el menú de pantalla lateral clásico', !!s.screenMenu, (on) => { s.screenMenu = on; saveSettings(); ui.applyLayout(); }),
-        chk('Barra menús', 'Mostrar la barra de menús clásica', !!s.menuBar, (on) => { s.menuBar = on; saveSettings(); ui.applyLayout(); }),
-        h('button', { class: 'stb', title: 'Personalización', html: '≡', onclick: (e) => ui.popup(e.clientX - 200, e.clientY - 230, [['Opciones...', 'OPTIONS'], ['Parámetros de dibujo...', 'DSETTINGS'], ['Atajos y alias (CUI)...', 'CUI'], ['Cargar menú .MNU...', 'MENU'], null, ['Pantalla limpia (cinta sí/no)', () => { s.ribbon = !s.ribbon; saveSettings(); ui.applyLayout(); }], ['Historial de comandos (F2)', 'TEXTSCR']]) }),
+        h('button', { class: 'stb txt', title: 'Espacio modelo o papel', text: d.active === 'Model' || d.mspace ? t('MODELO') : t('PAPEL'), onclick: () => { if (d.active !== 'Model') app.cmd.run(d.mspace ? 'PSPACE' : 'MSPACE'); } }),
+        sep(),
+        ib('stGrid', 'Mostrar rejilla del dibujo (F7)', v.GRIDMODE, tog('GRIDMODE')),
+        ib('stSnap', 'Modo forzcursor (F9)', v.SNAPMODE, tog('SNAPMODE')), dd('Parámetros de forzcursor', () => app.cmd.run('DSETTINGS')),
+        ib('stOrtho', 'Modo orto (F8)', v.ORTHOMODE, () => { d.setvar('ORTHOMODE', v.ORTHOMODE ? 0 : 1); if (v.ORTHOMODE) d.setvar('POLARMODE', 0); ui.status.update(); }),
+        ib('stPolar', 'Rastreo polar (F10)', v.POLARMODE, () => { d.setvar('POLARMODE', v.POLARMODE ? 0 : 1); if (v.POLARMODE) d.setvar('ORTHOMODE', 0); ui.status.update(); }, () => app.cmd.run('DSETTINGS')), dd('Ángulos polares', () => app.cmd.run('DSETTINGS')),
+        ib('stIso', 'Dibujo isométrico', !!v.SNAPSTYL, () => app.cmd.run('ISODRAFT')),
+        ib('stOtrack', 'Rastreo de referencias a objetos (F11)', !!(v.AUTOSNAP & 16), () => { d.setvar('AUTOSNAP', v.AUTOSNAP ^ 16); ui.status.update(); }),
+        ib('stOsnap', 'Referencia a objetos (F3)', !(v.OSMODE & 16384), () => { d.setvar('OSMODE', v.OSMODE ^ 16384); ui.status.update(); }, (e) => ui.osnapMenu(e)), dd('Modos de referencia a objetos', (e) => ui.osnapMenu(e)),
+        ib('stLw', 'Mostrar/ocultar grosor de línea', v.LWDISPLAY, () => { d.setvar('LWDISPLAY', v.LWDISPLAY ? 0 : 1); ui.status.update(); app.view.redraw(); }),
+        ib('stDyn', 'Entrada dinámica (F12)', v.DYNMODE, tog('DYNMODE')),
+        ib('stTransp', 'Mostrar/ocultar transparencia', v.TRANSPARENCYDISPLAY !== 0, () => { d.setvar('TRANSPARENCYDISPLAY', v.TRANSPARENCYDISPLAY === 0 ? 1 : 0); ui.status.update(); app.view.redraw(); }),
+        ib('stCycle', 'Ciclo de selección', (v.SELECTIONCYCLING || 0) >= 2, () => { d.setvar('SELECTIONCYCLING', (v.SELECTIONCYCLING || 0) >= 2 ? 0 : 2); ui.status.update(); }),
+        sep(),
+        h('button', { class: 'stb txt', title: 'Escala de anotación', text: v.CANNOSCALE || '1:1', onclick: (e) => ui.popup(e.clientX - 60, e.clientY - 330, [...(d.ext?.annoScales || ['1:1']).map((sc) => [sc, () => { app.setAnnoScale?.(sc); ui.status.update(); }, null, sc === v.CANNOSCALE]), null, ['Escala de anotación…', 'ANNOSCALE']]) }),
+        ...(app.cmd.recorder ? [h('button', { class: 'stb txt rec', title: 'Grabadora de acciones', text: '● REC', onclick: () => app.cmd.run('ACTSTOP') })] : []),
+        sep(),
+        ib('stGear', 'Espacio de trabajo y personalización', false, (e) => ui.popup(e.clientX - 230, e.clientY - 250, [['Opciones...', 'OPTIONS'], ['Parámetros de dibujo...', 'DSETTINGS'], ['Atajos y alias (CUI)...', 'CUI'], ['Cargar menú .MNU...', 'MENU'], null, ['Menú de pantalla clásico', () => { s.screenMenu = !s.screenMenu; saveSettings(); ui.applyLayout(); }, null, !!s.screenMenu], ['Barra de menús clásica', () => { s.menuBar = !s.menuBar; saveSettings(); ui.applyLayout(); }, null, !!s.menuBar], ['Cinta de opciones', () => { s.ribbon = !s.ribbon; saveSettings(); ui.applyLayout(); }, null, !!s.ribbon]])),
+        ib('stFull', 'Pantalla limpia (Ctrl+0)', !s.ribbon, () => { s.ribbon = !s.ribbon; saveSettings(); ui.applyLayout(); }),
+        ib('stMenu', 'Personalización', false, (e) => ui.popup(e.clientX - 200, e.clientY - 120, [['Coordenadas', () => { s.showCoords = s.showCoords === false; saveSettings(); ui.applyLayout(); }, null, s.showCoords !== false], ['Historial de comandos (F2)', 'TEXTSCR']])),
       );
     },
-    coords(p) { coords.textContent = `${fmt(p.x, 4)}, ${fmt(p.y, 4)}, 0.0000`; },
+    coords(p) { const u = app.doc?.ext?.ucs; if (u) { const q = { x: p.x - u.o.x, y: p.y - u.o.y }, c = Math.cos(-(u.a || 0)), s = Math.sin(-(u.a || 0)); p = { x: q.x * c - q.y * s, y: q.x * s + q.y * c }; } coords.textContent = `${fmt(p.x, 4)}, ${fmt(p.y, 4)}, ${fmt(p.z || 0, 4)}`; },
   };
   ui.osnapMenu = (e) => {
     const v = app.doc.vars;
@@ -128,6 +147,8 @@ export function createUI(app) {
     if (g.vi != null) { items.push(['Añadir vértice', () => eng.gripAction(g, 'add')]); if (g.ent.pts.length > 2) items.push(['Eliminar vértice', () => eng.gripAction(g, 'del')]); }
     else if (g.si != null) { items.push(['Añadir vértice', () => eng.gripAction(g, 'add')]); items.push(g.arcSeg ? ['Convertir en línea', () => eng.gripAction(g, 'line')] : ['Convertir en arco', () => eng.gripAction(g, 'arc')]); }
     else if (g.le) items.push(['Alargar', () => eng.gripAction(g, 'lengthen')]);
+    else if (g.dimText) items.splice(0, 1, ['Mover con línea de cota', () => eng.gripAction(g, 'stretch')], ['Mover solo texto', () => eng.gripAction(g, 'dimTextOnly')], ['Encima de línea de cota', () => eng.gripAction(g, 'dimAbove')], ['Centrar verticalmente', () => eng.gripAction(g, 'dimCenter')], ['Restablecer posición de texto', () => eng.gripAction(g, 'dimReset')]);
+    else if (g.dimLine) items.push(['Cota continua', () => eng.gripAction(g, 'dimContinue')], ['Cota de línea base', () => eng.gripAction(g, 'dimBaseline')]);
     ui.popup(r.left + sx + 10, r.top + sy + 10, items);
   };
   ui.contextMenu = (info) => {
@@ -195,7 +216,10 @@ export function createUI(app) {
     document.getElementById('screen').hidden = !s.screenMenu;
     document.getElementById('filetabs').hidden = s.fileTabs === false;
     document.getElementById('ltabs').hidden = s.layoutTabs === false;
-    ws.value = !s.ribbon && s.menuBar ? 'classic' : s.ribbon && (s.menuBar || s.screenMenu) ? 'both' : 'ribbon';
+    document.getElementById('coords').hidden = s.showCoords === false;
+    ws.value = s.ws3d && s.ribbon ? '3d' : !s.ribbon && s.menuBar ? 'classic' : s.ribbon && (s.menuBar || s.screenMenu) ? 'both' : 'ribbon';
+    // espacio Modelado 3D: vista 3D acoplada junto a la planta
+    if (!s.ws3d && app.v3d?.dock) app.v3d.close();
     app.doc.vars.PICKBOX = s.pickbox || app.doc.vars.PICKBOX;
     ui.ribbon.render(); ui.status.update();
     app.view.resize(); app.view.redraw();
@@ -205,9 +229,13 @@ export function createUI(app) {
     ui._rq = requestAnimationFrame(() => {
       ui._rq = null;
       ui.ribbon.render(); ui.props.render(); ui.layers.render(); ui.status.update(); ui.renderLayoutTabs(); ui.setTitle();
+      if (app.v3d?.dock) app.v3d.sync();
       const d = app.doc, tag = document.getElementById('vptag');
       tag.innerHTML = '';
-      tag.append(t('[-][Superior][Estructura alámbrica 2D]'), d.blockEdit ? h('b', { text: `  Editor de bloques: ${d.blockEdit.name}` }) : '', d.active !== 'Model' ? '  ' + t(d.mspace ? 'MODELO (ventana)' : 'PAPEL') : '');
+      const cam = d.ext?.view3d, VN = { Top: 'Superior', Bottom: 'Inferior', Front: 'Frontal', Back: 'Posterior', Left: 'Izquierda', Right: 'Derecha', SWiso: 'Isométrica SO', SEiso: 'Isométrica SE', NEiso: 'Isométrica NE', NWiso: 'Isométrica NO' };
+      const vk = !cam ? 'Top' : Object.keys(P3.PRESETS).find((k) => { const c = P3.presetCam(k), da = Math.abs(((c.az - cam.az) % (2 * Math.PI) + 3 * Math.PI) % (2 * Math.PI) - Math.PI); return Math.abs(c.el - cam.el) < 1e-3 && (da < 1e-3 || Math.abs(Math.cos(cam.el)) < 1e-6); });
+      const vsN = { '2dWireframe': 'Estructura alámbrica 2D', Wireframe: 'Estructura alámbrica', Hidden: 'Oculto', Shaded: 'Sombreado', Realistic: 'Realista' }[d.vars.VSCURRENT] || 'Estructura alámbrica 2D';
+      tag.append(cam || d.vars.VSCURRENT && d.vars.VSCURRENT !== '2dWireframe' ? `[-][${t(VN[vk] || 'Personalizada')}][${t(vsN)}]` : t('[-][Superior][Estructura alámbrica 2D]'), d.blockEdit ? h('b', { text: `  Editor de bloques: ${d.blockEdit.name}` }) : '', d.active !== 'Model' ? '  ' + t(d.mspace ? 'MODELO (ventana)' : 'PAPEL') : '');
       const be = d.blockEdit;
       let bar = document.getElementById('bedbar');
       if (be) {
@@ -261,6 +289,8 @@ export function createUI(app) {
       else if (/\.scr$/i.test(f.name)) app.lisp.runScript(await f.text());
       else if (/\.(mnu|mns)$/i.test(f.name)) ui.menu12.loadMNU(await f.text(), f.name);
       else if (/\.(dwg|dxf|wcad|json)$/i.test(f.name)) { ui.start.hide(); await app.io.openFile(f); }
+      else if (/\.(png|jpe?g|gif|bmp|webp)$/i.test(f.name) && app.attachImage) { const r = host.getBoundingClientRect(), p = app.view.toWorld(e.clientX - r.left, e.clientY - r.top); const data = await new Promise((ok) => { const fr = new FileReader(); fr.onload = () => ok(fr.result); fr.readAsDataURL(f); }); await app.attachImage(f.name, data, p, 100 / app.view.cur.s * 3); }
+      else if (/\.(xyz|pts|ply|las|csv)$/i.test(f.name) && app.attachCloud) await app.attachCloud(f);
     }
   });
   return ui;

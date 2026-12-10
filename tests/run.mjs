@@ -31,14 +31,15 @@ if (only !== 'unit') {
     const browser = await chromium.launch();
     for (const f of list('e2e')) {
       console.log(`• ${f}`); const t = mk(f);
-      const page = await browser.newPage({ viewport: { width: 1440, height: 860 } });
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 860 } });
+      const page = await ctx.newPage();
       page.on('pageerror', (e) => t.ok(false, `error en la página: ${e.message}`));
       page.on('dialog', (d) => d.dismiss().catch(() => {}));
       try {
         await page.goto(base + 'index.html'); await page.waitForFunction(() => window.webcad?.ui?.start);
         await (await import(path.join(dir, 'e2e', f))).default(page, t);
       } catch (e) { t.ok(false, `excepción: ${e.stack || e}`); }
-      await page.close();
+      await ctx.close();
     }
     await browser.close(); srv.close();
   }

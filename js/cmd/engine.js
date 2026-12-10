@@ -47,7 +47,7 @@ export class Engine {
   }
   resolveName(raw) {
     let n = norm(String(raw).trim());
-    const en = /^[.\-+]*_/.test(n); // prefijo _ = nombre inglés (como en AutoCAD localizado)
+    const en = /^[.\-+]*_/.test(n); // prefijo _ = nombre inglés (como en los CAD localizados)
     n = n.replace(/^[_.\-+]+/, (m) => (m.includes('-') ? '-' : ''));
     const dash = n.startsWith('-');
     let base = dash ? n.slice(1) : n;
@@ -98,6 +98,7 @@ export class Engine {
     if (transparent || cmd.transparentOnly) return this.runTransparent(cmd);
     if (this.active) { this.print(`** ${dispCmd(name)} command not allowed while ${dispCmd(this.active)} is active **`); return; }
     this.active = name; this.lastCmd = name.startsWith('-') ? name : raw;
+    this.recorder?.command(name);
     if (!cmd.noRepeat) this.lastCmd = name;
     this.ui?.cmdline?.echoCommand?.(dispCmd(name));
     this.doc.begin(name);
@@ -145,7 +146,7 @@ export class Engine {
   // ---- solicitud genérica
   ask(req) {
     return new Promise((resolve, reject) => {
-      req.resolve = (v) => { if (this.req === req) this.req = null; this.osOverride = null; if (v && v.x !== undefined && req.wantsPoint) this.lastPoint = v; resolve(v); this.view.redrawOverlay(); };
+      req.resolve = (v) => { if (this.req === req) this.req = null; this.osOverride = null; if (v && v.x !== undefined && req.wantsPoint) this.lastPoint = v; this.recorder?.input(req, v); resolve(v); this.view.redrawOverlay(); };
       req.reject = (e) => { if (this.req === req) this.req = null; reject(e); };
       req.kws = req.kws || parseKws(req.prompt);
       if (!req.raw) { const li = kwInfos(req.kws.map((k) => k.name)); req.kws = req.kws.map((k, i) => ({ ...k, ...li[i] })); }
@@ -355,7 +356,23 @@ export class Engine {
     }
     if (req.single && req.sel.length) req.resolve(req.sel);
   }
+  polySelect(pts, crossing) {
+    if (this.view?.P) { const b = G.bbNew(); for (const p of pts) G.bbAdd(b, p); return this.view.windowSelectProj({ x: b.x1, y: b.y1 }, { x: b.x2, y: b.y2 }, crossing); }
+    const d = this.doc, poly = pts.map((p, i) => ({ k: 'L', a: p, b: pts[(i + 1) % pts.length] }));
+    const pb = G.bbNew(); for (const p of pts) G.bbAdd(pb, p);
+    return d.space.filter((e) => {
+      if (!d.isVisible(e)) return false;
+      const b = E.entBBox(e, d); if (G.bbValid(b) && !G.bbOverlap(b, pb)) return false;
+      const ps = E.prims(e, d);
+      if (!ps.length) { const q = e.p || e.c || (G.bbValid(b) ? { x: (b.x1 + b.x2) / 2, y: (b.y1 + b.y2) / 2 } : null); return !!q && G.ptInPoly(q, pts); }
+      const inside = ps.every((p) => G.ptInPoly(p.k === 'L' ? p.a : G.polar(p.c, p.a1, p.r), pts) && (p.k !== 'L' || G.ptInPoly(p.b, pts)));
+      if (inside) return true;
+      if (!crossing) return false;
+      return ps.some((p) => poly.some((q) => G.primInter(p, q).length)) || (e.type === 'HATCH' && E.entDist(e, pts[0], d) === 0);
+    });
+  }
   windowSelect(p1, p2, crossing) {
+    if (this.view?.P) return this.view.windowSelectProj(p1, p2, crossing);
     const bb = { x1: Math.min(p1.x, p2.x), y1: Math.min(p1.y, p2.y), x2: Math.max(p1.x, p2.x), y2: Math.max(p1.y, p2.y) };
     const d = this.doc, out = [];
     for (const e of d.space) {
@@ -376,6 +393,7 @@ export class Engine {
   clearSel(redraw = true) { this.sel = []; this.grips = []; this.gripDrag = null; if (redraw) { this.view?.redrawOverlay(); this.ui?.refresh?.(); } }
   setSel(arr) { this.sel = arr.filter((e) => this.doc.isVisible(e)); this.updateGrips(); this.ui?.refresh?.(); this.view.redrawOverlay(); }
   updateGrips() {
+    this.hotGrips = [];
     this.grips = [];
     if (!this.doc.vars.GRIPS) return;
     const ents = this.sel.slice(0, 100);
@@ -388,6 +406,14 @@ export class Engine {
   }
   pointerMove(info) {
     const req = this.req;
+    const w = this.win;
+    // arrastrar con el botón pulsado = rectángulo (ventana o captura según el sentido); Ctrl + arrastrar = lazo
+    if (w && w.down && (info.ev?.buttons & 1) && this.doc.vars.LASSOMODE !== 0 && (info.ctrl || info.ev?.ctrlKey || w.lasso)) {
+      const last = w.spath[w.spath.length - 1];
+      if (Math.hypot(info.sx - last.x, info.sy - last.y) > 3) { w.spath.push({ x: info.sx, y: info.sy }); w.path.push({ ...info.raw }); }
+      if (!w.lasso && Math.hypot(info.sx - w.sx, info.sy - w.sy) > 8) { w.lasso = true; w.crossing = info.sx < w.sx; }
+      if (w.lasso) this.view.redrawOverlay();
+    }
     if (!req || req.kind === 'select' || req.kind === 'entity') {
       const before = this.hover;
       this.hover = (this.win || this.gripDrag) ? null : this.view.pickAt(info.raw);
@@ -396,10 +422,10 @@ export class Engine {
         if (hg !== this.hoverGrip) {
           this.hoverGrip = hg; clearTimeout(this._gmT);
           // pinzamientos multifunción: al parar el cursor sobre uno aparece su menú
-          if (hg && (hg.vi != null || hg.si != null || hg.le)) this._gmT = setTimeout(() => { if (this.hoverGrip === hg && !this.req && !this.gripDrag) this.ui?.gripMenu?.(hg, info.sx, info.sy); }, 550);
+          if (hg && (hg.vi != null || hg.si != null || hg.le || hg.dimText || hg.dimLine)) this._gmT = setTimeout(() => { if (this.hoverGrip === hg && !this.req && !this.gripDrag) this.ui?.gripMenu?.(hg, info.sx, info.sy); }, 550);
         }
       }
-      if (before !== this.hover) this.view.redrawOverlay();
+      if (before !== this.hover) { this.hoverT = performance.now(); clearTimeout(this._rtT); if (this.hover && !req) this._rtT = setTimeout(() => this.view.redrawOverlay(), 650); this.view.redrawOverlay(); }
     } else if (this.hover) { this.hover = null; }
   }
   pointerDown(info) {
@@ -421,9 +447,17 @@ export class Engine {
     if (this.win) return this.finishWindow(info);
     if (!req) {
       const g = this.gripAt(info.sx, info.sy);
-      if (g) return this.startGrip(g);
+      // Mayús + clic: varios pinzamientos activos que se estiran a la vez
+      if (g && info.shift && !g.kind?.startsWith('d')) { this.hotGrips ||= []; const i = this.hotGrips.indexOf(g); if (i >= 0) this.hotGrips.splice(i, 1); else this.hotGrips.push(g); this.view.redrawOverlay(); return; }
+      if (g) { if (this.hotGrips?.length && !this.hotGrips.includes(g)) this.hotGrips = []; return this.startGrip(g); }
     }
     const e = this.view.pickAt(info.raw);
+    if (e && !req && info.ctrl && e.url && this.app.openHyperlink) { this.app.openHyperlink(e); return; }
+    if (e && !info.shift && this.cyclePick(info, (x) => {
+      if (req && this.req === req) { if (this.selectable(x, req) && !req.sel.includes(x)) req.sel.push(x); this.print(`1 found, ${req.sel.length} total`); if (req.single) return req.resolve(req.sel); }
+      else if (!req) { if (!this.sel.includes(x)) this.sel.push(x); this.updateGrips(); this.ui?.refresh?.(); }
+      this.view.redrawOverlay();
+    })) return;
     if (e) {
       if (req) {
         if (!this.selectable(e, req)) { this.print('1 was on a locked layer.'); return; }
@@ -438,18 +472,48 @@ export class Engine {
       if (info.shift) this.sel = this.sel.filter((x) => !grp.includes(x)); else for (const x of grp) if (!this.sel.includes(x)) this.sel.push(x);
       this.updateGrips(); this.ui?.refresh?.(); this.view.redrawOverlay(); return;
     }
-    this.win = { p1: info.raw, sx: info.sx, sy: info.sy, t: performance.now(), shift: info.shift };
+    this.win = { p1: info.raw, sx: info.sx, sy: info.sy, t: performance.now(), shift: info.shift, down: true, path: [{ ...info.raw }], spath: [{ x: info.sx, y: info.sy }] };
     this.view.redrawOverlay();
   }
   pointerUp(info) {
     if (this.win && info.button === 0) {
       const moved = Math.hypot(info.sx - this.win.sx, info.sy - this.win.sy);
+      if (this.win.lasso && this.win.path.length > 2) return this.finishLasso(info);
       if (moved > 6) this.finishWindow(info);
+      else if (this.win) this.win.down = false;
     }
+  }
+  // selección por lazo: arrastrar a la derecha = ventana, a la izquierda = captura
+  finishLasso(info) {
+    const w = this.win; this.win = null;
+    const found = this.withGroups(this.polySelect(w.path, w.crossing));
+    const req = this.req;
+    if (req && req.kind === 'select') {
+      const ok = found.filter((e) => this.selectable(e, req));
+      if (info.shift || req.mode === 'remove') req.sel = req.sel.filter((e) => !ok.includes(e));
+      else for (const e of ok) if (!req.sel.includes(e)) req.sel.push(e);
+      this.print(`${ok.length} found, ${req.sel.length} total`);
+      if (req.single && req.sel.length) return req.resolve(req.sel);
+    } else if (!req) {
+      if (info.shift || w.shift) this.sel = this.sel.filter((e) => !found.includes(e));
+      else for (const e of found) if (!this.sel.includes(e)) this.sel.push(e);
+      this.updateGrips(); this.ui?.refresh?.();
+    }
+    this.view.redrawOverlay();
+  }
+  // ciclo de selección: si hay varios objetos superpuestos bajo el cursor se muestra una lista para elegir
+  cyclePick(info, cb) {
+    const all = this.view.pickAll(info.raw);
+    if (all.length < 2 || !(this.doc.vars.SELECTIONCYCLING >= 2) || !this.ui?.popup) return false;
+    const r = this.view.host.getBoundingClientRect(), T = this.app.ui?.typeName || ((t) => t);
+    this.ui.popup(r.left + info.sx + 12, r.top + info.sy + 12, all.slice(0, 12).map((e) => [`${T(e.type)} — ${e.layer || '0'}`, () => cb(e)]));
+    this._cycling = all;
+    return true;
   }
   finishWindow(info) {
     const w = this.win; this.win = null;
-    const found = this.withGroups(this.windowSelect(w.p1, info.raw, info.raw.x < w.p1.x));
+    // ventana (izquierda → derecha, objetos enteros dentro) o captura (derecha → izquierda, objetos tocados), según la pantalla
+    const found = this.withGroups(this.windowSelect(w.p1, info.raw, info.sx != null && w.sx != null ? info.sx < w.sx : info.raw.x < w.p1.x));
     const req = this.req;
     if (req && req.kind === 'select') {
       const ok = found.filter((e) => this.selectable(e, req));
@@ -498,6 +562,12 @@ export class Engine {
     if (act === 'del') { if (e.pts.length <= 2) return; d.begin('GRIP_REMOVEVERTEX'); d.touch(e); e.pts.splice(g.vi, 1); E.invalidate(e); d.end(); this.updateGrips(); this.view.redraw(); return; }
     if (act === 'arc') return one((x, p) => E.setSegThrough(x, g.si, p));
     if (act === 'line') { d.begin('GRIP_TOLINE'); d.touch(e); e.pts[g.si] = { ...e.pts[g.si], b: 0 }; E.invalidate(e); d.end(); this.updateGrips(); this.view.redraw(); return; }
+    if (act === 'dimTextOnly') return one((x, p) => { x.tp = p; });
+    if (act === 'dimWithLine') return one((x, p) => { delete x.tp; x.dp = p; });
+    if (act === 'dimReset') { d.begin('GRIP_DIMTEXT'); d.touch(e); delete e.tp; E.invalidate(e); d.end(); this.updateGrips(); this.view.redraw(); return; }
+    if (act === 'dimAbove' || act === 'dimCenter') { d.begin('GRIP_DIMTEXT'); d.touch(e); e.st = { ...(e.st || {}), dimtad: act === 'dimAbove' ? 1 : 0 }; delete e.tp; E.invalidate(e); d.end(); this.updateGrips(); this.view.redraw(); return; }
+    if (act === 'dimContinue') { this.sel = []; this.lastDim = e; return this.run('DIMCONTINUE'); }
+    if (act === 'dimBaseline') { this.sel = []; this.lastDim = e; return this.run('DIMBASELINE'); }
     if (act === 'lengthen') { const fix = g.le === 1 ? 'p2' : 'p1', mov = g.le === 1 ? 'p1' : 'p2'; const dir = G.norm(G.sub(e[mov], e[fix])); return one((x, p) => { x[mov] = G.add(x[fix], G.mul(dir, Math.max(1e-9, G.dot(G.sub(p, x[fix]), dir)))); }); }
   }
   startGrip(g) {
@@ -506,7 +576,7 @@ export class Engine {
       this.updateGrips(); this.view.redraw(); return;
     }
     if (g.kind === 'dvis' || g.kind === 'dlook') return this.ui?.visMenu?.(g);
-    this.gripDrag = { grip: g, base: g.p, mode: 0 };
+    this.gripDrag = { grip: g, base: g.p, mode: 0, multi: this.hotGrips?.length > 1 && this.hotGrips.includes(g) ? this.hotGrips.slice() : null };
     this.ui?.cmdline?.setPrompt?.(tKnown('** ESTIRAR **') + '\n' + tKnown('Precise punto de estiramiento (Espacio = siguiente modo, Esc = cancelar):'));
     this.view.redrawOverlay();
   }
@@ -532,6 +602,7 @@ export class Engine {
     const gd = this.gripDrag, g = gd.grip;
     if (gd.mode === 0) {
       if (gd.only) return [g];
+      if (gd.multi) return gd.multi;
       const same = this.grips.filter((x) => x === g || (!g.kind?.startsWith('d') && !x.kind?.startsWith('d') && G.eq(x.p, g.p, 1e-9)));
       return same;
     }
@@ -541,6 +612,13 @@ export class Engine {
     const gd = this.gripDrag; if (!gd) return null;
     if (gd.mode === 0) {
       const out = [];
+      if (gd.multi) {
+        // un clon por entidad con todos sus pinzamientos activos desplazados
+        const d0 = G.sub(p, gd.base), byEnt = new Map();
+        for (const g of gd.multi) { if (!byEnt.has(g.ent)) byEnt.set(g.ent, E.cloneEnt(g.ent)); g.set(byEnt.get(g.ent), G.add(g.p, d0)); }
+        for (const c of byEnt.values()) { E.invalidate(c); c._ghost = false; out.push(c); }
+        return out;
+      }
       for (const g of this.gripTargets()) { const c = E.cloneEnt(g.ent); if (g.kind?.startsWith('d')) { c.name = g.ent.name; E.dynSetFromPoint(c, this.doc, g, p); } else g.set(c, p); E.invalidate(c); c._ghost = false; out.push(c); }
       return out;
     }
@@ -552,7 +630,8 @@ export class Engine {
     const targets = gd.mode === 0 ? this.gripTargets() : null, m = gd.mode === 0 ? null : this.gripXform(p);
     this.gripDrag = null;
     this.doc.begin('GRIP_' + ['STRETCH', 'MOVE', 'ROTATE', 'SCALE', 'MIRROR'][gd.mode]);
-    if (targets) for (const g of targets) { this.doc.touch(g.ent); g.set(g.ent, p); E.invalidate(g.ent); }
+    if (targets && gd.multi) { const d0 = G.sub(p, gd.base); const pts = gd.multi.map((g) => G.add(g.p, d0)); gd.multi.forEach((g, i) => { this.doc.touch(g.ent); g.set(g.ent, pts[i]); E.invalidate(g.ent); }); this.hotGrips = []; }
+    else if (targets) for (const g of targets) { this.doc.touch(g.ent); if (g.kind?.startsWith('d')) E.dynSetFromPoint(g.ent, this.doc, g, p); else g.set(g.ent, p); E.invalidate(g.ent); }
     else for (const e of this.sel) { this.doc.touch(e); E.transformEnt(e, m, { mirrtext: this.doc.vars.MIRRTEXT }); }
     this.doc.end();
     this.updateGrips(); this.ui?.cmdline?.setPrompt?.(''); this.view.redraw(); this.ui?.refresh?.();
@@ -593,13 +672,17 @@ const NUM = '[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?';
 export function parsePoint(t, eng) {
   t = t.trim();
   const last = eng.lastPoint || { x: 0, y: 0 };
-  let rel = false, abs = false;
+  let rel = false, wcs = false;
   if (t.startsWith('@')) { rel = true; t = t.slice(1); if (!t) return { ...last }; }
-  else if (t.startsWith('#')) { abs = true; t = t.slice(1); }
-  void abs;
+  else if (t.startsWith('#')) t = t.slice(1);
+  if (t.startsWith('*')) { wcs = true; t = t.slice(1); }
+  // SCP actual: las coordenadas escritas se interpretan en el SCP (salvo con el prefijo *)
+  const u = !wcs && eng.doc?.ext?.ucs;
+  const toW = (p) => (u ? G.add(u.o, G.rotate(p, { x: 0, y: 0 }, u.a || 0)) : p);
+  const vec = (p) => (u ? G.rotate(p, { x: 0, y: 0 }, u.a || 0) : p);
   let m = new RegExp(`^(${NUM})\\s*,\\s*(${NUM})(?:\\s*,\\s*(${NUM}))?$`).exec(t);
-  if (m) { const p = { x: +m[1], y: +m[2] }; return rel ? G.add(last, p) : p; }
+  if (m) { const p = { x: +m[1], y: +m[2] }; const q = rel ? G.add(last, vec(p)) : toW(p); if (m[3] != null) q.z = +m[3] + (rel ? last.z || 0 : 0); return q; }
   m = new RegExp(`^(${NUM})\\s*<\\s*(.+)$`).exec(t);
-  if (m) { const a = parseAngle(m[2], eng.doc); if (a == null) return null; const p = G.polar({ x: 0, y: 0 }, a, +m[1]); return rel ? G.add(last, p) : p; }
+  if (m) { const a = parseAngle(m[2], eng.doc); if (a == null) return null; const p = G.polar({ x: 0, y: 0 }, a, +m[1]); return rel ? G.add(last, vec(p)) : toW(p); }
   return null;
 }
